@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+env/
+.env
+.env.*
+!.env.example
+node_modules/
+frontend/dist/
+.vscode/
+.idea/
+*.db
+*.sqlite3
+*.log
