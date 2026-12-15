@@ -105,9 +105,13 @@ class EmailApprovalTests(unittest.TestCase):
                     {"connected": False},
                 )
                 self.assertEqual(client.get("/gmail/emails").status_code, 401)
-            callback = client.get("/auth/gmail/callback?state=unbound")
+            with self.assertLogs("backend.main", level="WARNING") as captured:
+                callback = client.get("/auth/gmail/callback?state=unbound")
 
         self.assertEqual(callback.status_code, 400)
+        logs = "\n".join(captured.output)
+        self.assertIn("OAuthStateValidationError", logs)
+        self.assertNotIn("unbound", logs)
 
 
 if __name__ == "__main__":

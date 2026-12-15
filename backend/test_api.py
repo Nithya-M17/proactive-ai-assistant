@@ -149,6 +149,55 @@ class AssistantApiTests(unittest.TestCase):
         self.assertIn("Explicit user approval", response.json()["detail"])
         gmail_service.assert_not_called()
 
+    def test_oauth_callback_uses_configured_redirect_and_matching_state(self):
+        flow = Mock()
+        flow.credentials.to_json.return_value = '{"test_token":"placeholder"}'
+        token_path = Path(self.temp_dir.name) / "token.json"
+        with (
+            patch("backend.main.REDIRECT_URI", "http://testserver/auth/gmail/callback"),
+            patch("backend.main.TOKEN_FILE", token_path),
+            patch("backend.main.create_gmail_flow", return_value=flow) as create_flow,
+        ):
+            self.client.cookies.set("gmail_oauth_state", "test-state")
+            response = self.client.get(
+                "/auth/gmail/callback?state=test-state&code=test-code",
+                follow_redirects=False,
+            )
+
+        self.assertEqual(response.status_code, 307)
+        create_flow.assert_called_once_with(state="test-state")
+        flow.fetch_token.assert_called_once_with(
+            authorization_response=(
+                "http://testserver/auth/gmail/callback?"
+                "state=test-state&code=test-code"
+            )
+        )
+        self.assertTrue(token_path.is_file())
+
+    def test_oauth_failure_logs_type_without_sensitive_exception_text(self):
+        class InvalidGrantError(Exception):
+            pass
+
+        flow = Mock()
+        flow.fetch_token.side_effect = InvalidGrantError(
+            "authorization_code=not-for-logs client_secret=not-for-logs"
+        )
+        with (
+            patch("backend.main.REDIRECT_URI", "http://testserver/auth/gmail/callback"),
+            patch("backend.main.create_gmail_flow", return_value=flow),
+            self.assertLogs("backend.main", level="ERROR") as captured,
+        ):
+            self.client.cookies.set("gmail_oauth_state", "test-state")
+            response = self.client.get(
+                "/auth/gmail/callback?state=test-state&code=test-code",
+            )
+
+        self.assertEqual(response.status_code, 400)
+        logs = "\n".join(captured.output)
+        self.assertIn("InvalidGrantError", logs)
+        self.assertIn("redirect URI consistency", logs)
+        self.assertNotIn("not-for-logs", logs)
+
 
 if __name__ == "__main__":
     unittest.main()

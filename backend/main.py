@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import json
+import logging
 import os
 import secrets
 import sys
@@ -36,6 +37,42 @@ def _is_local_http(url: str) -> bool:
     return parsed.scheme == "http" and parsed.hostname in {"localhost", "127.0.0.1"}
 
 
+def _oauth_error_diagnostic(error: Exception, stage: str) -> str:
+    error_type = type(error).__name__
+    if error_type == "InvalidGrantError":
+        return (
+            "Google rejected the authorization code; verify redirect URI consistency "
+            "and that the code has not expired or already been used."
+        )
+    if error_type == "MismatchingStateError":
+        return "OAuth state validation failed; restart Gmail login in the same browser."
+    if isinstance(error, OSError) and stage == "token persistence":
+        return "The local OAuth token could not be saved; check backend file permissions."
+    return (
+        f"OAuth {stage} failed; verify the Google client configuration, redirect URI, "
+        "consent, and network connection."
+    )
+
+
+def _callback_url_matches(request_url: str) -> bool:
+    configured = urlparse(REDIRECT_URI)
+    observed = urlparse(request_url)
+    try:
+        return (
+            configured.scheme.lower(),
+            configured.hostname,
+            configured.port,
+            configured.path,
+        ) == (
+            observed.scheme.lower(),
+            observed.hostname,
+            observed.port,
+            observed.path,
+        )
+    except ValueError:
+        return False
+
+
 if ENVIRONMENT == "development" and _is_local_http(REDIRECT_URI):
     os.environ["OAUTHLIB_INSECURE_TRANSPORT"] = "1"
 else:
@@ -56,6 +93,8 @@ from backend.storage import (  # noqa: E402
     save_analysis,
     update_task_status,
 )
+
+logger = logging.getLogger(__name__)
 
 app = FastAPI(
     title="Proactive Personal AI Assistant",
@@ -233,14 +272,32 @@ def gmail_login():
 def gmail_callback(request: Request):
     error = request.query_params.get("error")
     if error:
+        logger.warning(
+            "Gmail OAuth callback denied (OAuthAuthorizationError): "
+            "Google returned an authorization error; check user consent and test-user access."
+        )
         raise HTTPException(status_code=400, detail="Google authorization was denied.")
     state = request.query_params.get("state")
     cookie_state = request.cookies.get("gmail_oauth_state")
     if not state or not cookie_state or not secrets.compare_digest(state, cookie_state):
+        logger.warning(
+            "Gmail OAuth callback rejected (OAuthStateValidationError): "
+            "state was missing or did not match the browser cookie."
+        )
         raise HTTPException(status_code=400, detail="OAuth state validation failed.")
+    if not _callback_url_matches(str(request.url)):
+        logger.warning(
+            "Gmail OAuth callback URL differs from GMAIL_REDIRECT_URI; "
+            "token exchange will use the configured redirect URI."
+        )
+    stage = "flow setup"
     try:
         flow = create_gmail_flow(state=state)
-        flow.fetch_token(authorization_response=str(request.url))
+        stage = "authorization code exchange"
+        flow.fetch_token(
+            authorization_response=f"{REDIRECT_URI}?{request.url.query}"
+        )
+        stage = "token persistence"
         TOKEN_FILE.write_text(flow.credentials.to_json(), encoding="utf-8")
         response = RedirectResponse(
             f"{os.getenv('FRONTEND_URL', 'http://localhost:5173')}?gmail=connected"
@@ -248,10 +305,16 @@ def gmail_callback(request: Request):
         response.delete_cookie("gmail_oauth_state", path="/auth/gmail/callback")
         return response
     except Exception as error:
+        logger.error(
+            "Gmail OAuth callback failed during %s (%s): %s",
+            stage,
+            type(error).__name__,
+            _oauth_error_diagnostic(error, stage),
+        )
         raise HTTPException(
             status_code=400,
             detail="Gmail authentication failed. Verify the OAuth redirect URI and consent.",
-        ) from error
+        ) from None
 
 
 @app.get("/gmail/emails")
