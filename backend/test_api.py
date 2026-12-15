@@ -3,6 +3,7 @@ import os
 import tempfile
 import unittest
 from contextlib import asynccontextmanager
+from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, call, patch
@@ -239,6 +240,8 @@ class AssistantApiTests(unittest.TestCase):
             patch("backend.main._gmail_connected") as gmail_connected,
             patch("backend.main._groq_client", return_value=client),
             patch("backend.main.gmail_mcp_session") as mcp_session,
+            patch("backend.main.get_tasks") as saved_tasks,
+            patch("backend.main.get_latest_summary") as saved_summary,
         ):
             response = self.client.post(
                 "/chat",
@@ -249,7 +252,81 @@ class AssistantApiTests(unittest.TestCase):
         self.assertEqual(response.json()["reply"], "2 + 2 = 4.")
         gmail_connected.assert_not_called()
         mcp_session.assert_not_called()
+        saved_tasks.assert_not_called()
+        saved_summary.assert_not_called()
         self.assertNotIn("tools", client.chat.completions.create.call_args.kwargs)
+
+    def test_chat_uses_saved_tasks_and_gmail_summary_for_today_priorities(self):
+        summary = "A client needs the signed agreement; a roadmap review is also pending."
+        tasks = [
+            {
+                "email_id": "mail-contract",
+                "title": "Send the signed agreement",
+                "due_date": "2026-12-16",
+                "priority": "high",
+            },
+            {
+                "email_id": "mail-roadmap",
+                "title": "Review the product roadmap",
+                "due_date": None,
+                "priority": "medium",
+            },
+        ]
+        main.save_analysis(summary, tasks)
+        client = fake_groq_client(
+            'The top task is "Send the signed agreement" '
+            "(high priority, due 2026-12-16)."
+        )
+        with (
+            patch("backend.main._gmail_connected") as gmail_connected,
+            patch("backend.main._groq_client", return_value=client),
+            patch("backend.main.gmail_mcp_session") as mcp_session,
+        ):
+            response = self.client.post(
+                "/chat",
+                json={
+                    "message": "What are the most important things I need to do today?",
+                    "conversation_id": "today-priorities",
+                },
+            )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertIn("Send the signed agreement", response.json()["reply"])
+        self.assertIn("2026-12-16", response.json()["reply"])
+        messages = client.chat.completions.create.call_args.kwargs["messages"]
+        system_prompt = messages[0]["content"]
+        context_message = messages[1]["content"]
+        context = json.loads(
+            context_message.split("Saved personal data for reference only ", 1)[1]
+            .split(": ", 1)[1]
+        )
+        self.assertEqual(context["latest_gmail_summary"], summary)
+        self.assertEqual(
+            context["saved_tasks"],
+            [
+                {
+                    "title": "Send the signed agreement",
+                    "priority": "high",
+                    "due_date": "2026-12-16",
+                    "status": "pending",
+                },
+                {
+                    "title": "Review the product roadmap",
+                    "priority": "medium",
+                    "due_date": None,
+                    "status": "pending",
+                },
+            ],
+        )
+        self.assertEqual(context["today"], date.today().isoformat())
+        self.assertIn("Never invent a task or deadline", system_prompt)
+        self.assertEqual(messages[1]["role"], "user")
+        self.assertEqual(
+            messages[2]["content"],
+            "What are the most important things I need to do today?",
+        )
+        gmail_connected.assert_not_called()
+        mcp_session.assert_not_called()
 
     def test_chat_reuses_repeated_tool_result_and_finishes(self):
         client = Mock()
