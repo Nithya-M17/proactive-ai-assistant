@@ -26,6 +26,22 @@ class FakeMcpSession:
         self.calls.append((name, arguments))
         return self.results.pop(0)
 
+    async def list_tools(self):
+        return SimpleNamespace(
+            tools=[
+                SimpleNamespace(
+                    name="list_recent_emails",
+                    description="List recent Gmail messages",
+                    inputSchema={"type": "object", "properties": {"limit": {"type": "integer"}}},
+                ),
+                SimpleNamespace(
+                    name="read_email",
+                    description="Read a Gmail message",
+                    inputSchema={"type": "object", "properties": {"email_id": {"type": "string"}}},
+                ),
+            ]
+        )
+
 
 def mcp_text_result(*payloads):
     return SimpleNamespace(
@@ -47,6 +63,23 @@ def fake_groq_client(content):
         ]
     )
     return client
+
+
+def fake_chat_response(content=None, tool_calls=None):
+    return SimpleNamespace(
+        choices=[
+            SimpleNamespace(
+                message=SimpleNamespace(content=content, tool_calls=tool_calls)
+            )
+        ]
+    )
+
+
+def fake_tool_call(call_id, name, arguments):
+    return SimpleNamespace(
+        id=call_id,
+        function=SimpleNamespace(name=name, arguments=json.dumps(arguments)),
+    )
 
 
 class AssistantApiTests(unittest.TestCase):
@@ -199,6 +232,111 @@ class AssistantApiTests(unittest.TestCase):
         history = self.client.get("/conversation?conversation_id=demo").json()["messages"]
         self.assertEqual([item["role"] for item in history], ["user", "assistant"])
         self.assertEqual(history[1]["content"], "Your next step is the proposal review.")
+
+    def test_simple_chat_does_not_check_or_call_gmail_tools(self):
+        client = fake_groq_client("2 + 2 = 4.")
+        with (
+            patch("backend.main._gmail_connected") as gmail_connected,
+            patch("backend.main._groq_client", return_value=client),
+            patch("backend.main.gmail_mcp_session") as mcp_session,
+        ):
+            response = self.client.post(
+                "/chat",
+                json={"message": "What is 2 + 2?", "conversation_id": "simple"},
+            )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["reply"], "2 + 2 = 4.")
+        gmail_connected.assert_not_called()
+        mcp_session.assert_not_called()
+        self.assertNotIn("tools", client.chat.completions.create.call_args.kwargs)
+
+    def test_chat_reuses_repeated_tool_result_and_finishes(self):
+        client = Mock()
+        tool_call = fake_tool_call(
+            "call-1", "list_recent_emails", {"limit": 1}
+        )
+        client.chat.completions.create.side_effect = [
+            fake_chat_response(tool_calls=[tool_call]),
+            fake_chat_response(tool_calls=[fake_tool_call(
+                "call-2", "list_recent_emails", {"limit": 1}
+            )]),
+            fake_chat_response(content="You have one recent email."),
+        ]
+        session = FakeMcpSession(
+            mcp_text_result({"id": "mail-1", "subject": "Update"})
+        )
+        with (
+            patch("backend.main._gmail_connected", return_value=True),
+            patch("backend.main._groq_client", return_value=client),
+            patch(
+                "backend.main.gmail_mcp_session",
+                return_value=fake_mcp_session(session),
+            ),
+        ):
+            response = self.client.post(
+                "/chat",
+                json={
+                    "message": "Show my latest emails",
+                    "conversation_id": "repeat-tool",
+                },
+            )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["reply"], "You have one recent email.")
+        self.assertEqual(len(session.calls), 1)
+        self.assertNotIn(
+            "tools", client.chat.completions.create.call_args_list[-1].kwargs
+        )
+
+    def test_chat_tool_limit_returns_a_final_answer_without_failing(self):
+        client = Mock()
+        client.chat.completions.create.side_effect = [
+            fake_chat_response(
+                tool_calls=[
+                    fake_tool_call("call-1", "list_recent_emails", {"limit": 2})
+                ]
+            ),
+            fake_chat_response(
+                tool_calls=[
+                    fake_tool_call("call-2", "read_email", {"email_id": "mail-1"})
+                ]
+            ),
+            fake_chat_response(
+                tool_calls=[
+                    fake_tool_call("call-3", "read_email", {"email_id": "mail-2"})
+                ]
+            ),
+            fake_chat_response(content="I found two recent messages."),
+        ]
+        session = FakeMcpSession(
+            mcp_text_result({"id": "mail-1"}, {"id": "mail-2"}),
+            mcp_text_result({"id": "mail-1", "subject": "First"}),
+            mcp_text_result({"id": "mail-2", "subject": "Second"}),
+        )
+        with (
+            patch("backend.main._gmail_connected", return_value=True),
+            patch("backend.main._groq_client", return_value=client),
+            patch(
+                "backend.main.gmail_mcp_session",
+                return_value=fake_mcp_session(session),
+            ),
+        ):
+            response = self.client.post(
+                "/chat",
+                json={
+                    "message": "Show my latest emails and read both messages",
+                    "conversation_id": "limited-tools",
+                },
+            )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["reply"], "I found two recent messages.")
+        self.assertEqual(len(session.calls), main.GMAIL_CHAT_TOOL_LIMIT)
+        self.assertEqual(client.chat.completions.create.call_count, 4)
+        self.assertNotIn(
+            "tools", client.chat.completions.create.call_args_list[-1].kwargs
+        )
 
     def test_draft_endpoint_returns_an_unsent_reply(self):
         email = {

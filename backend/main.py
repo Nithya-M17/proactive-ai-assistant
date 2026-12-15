@@ -286,6 +286,32 @@ def _email_tools(mcp_tools: list) -> list[dict]:
     ]
 
 
+GMAIL_CHAT_TOOL_LIMIT = 3
+CHAT_TOOL_LIMIT_REPLY = (
+    "I couldn't finish checking your emails within the safe tool-call limit. "
+    "Please narrow the request and try again."
+)
+_GMAIL_CHAT_INTENT = re.compile(
+    r"\b(?:my|the|latest|recent|unread|important|new)\s+"
+    r"(?:gmail|inbox|e-?mails?|messages?)\b"
+    r"|\b(?:check|read|search|find|summari[sz]e|review|show|list|open|fetch)\s+"
+    r"(?:(?:my|the|latest|recent|unread)\s+)?"
+    r"(?:gmail|inbox|e-?mails?|messages?)\b"
+    r"|\b(?:e-?mails?|messages?|mail)\s+(?:from|about|with|regarding)\b"
+    r"|\bwhat\s+(?:does|is\s+in)\s+(?:my|the|this|that)\s+(?:e-?mail|message)\b"
+    r"|\b(?:reply|respond)\s+to\s+(?:(?:my|the|this|that)\s+)?"
+    r"(?:e-?mail|message)\b"
+    r"|\b(?:did|have)\s+i\s+(?:receive|received|get)\s+(?:any\s+)?"
+    r"(?:e-?mail|message)\b"
+    r"|\b(?:what|who)\s+did\b.{0,40}\b(?:email|message|send)\s+me\b",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _needs_gmail_chat_tools(message: str) -> bool:
+    return bool(_GMAIL_CHAT_INTENT.search(message))
+
+
 @app.get("/")
 def home() -> dict:
     return {"message": "Proactive Personal AI Assistant", "status": "running"}
@@ -538,11 +564,16 @@ async def chat(request: ChatRequest) -> dict:
     }
 
     try:
-        if not _gmail_connected():
-            system_message["content"] += (
-                " Gmail is currently not connected. Do not claim inbox access; "
-                "direct the user to connect Gmail first."
-            )
+        needs_gmail_tools = _needs_gmail_chat_tools(request.message)
+        gmail_connected = needs_gmail_tools and _gmail_connected()
+        if not gmail_connected:
+            if needs_gmail_tools:
+                system_message["content"] += (
+                    " Gmail is currently not connected. Do not claim inbox access; "
+                    "direct the user to connect Gmail first."
+                )
+
+        if not gmail_connected:
             response = await asyncio.to_thread(
                 client.chat.completions.create,
                 model=_groq_model(),
@@ -556,20 +587,35 @@ async def chat(request: ChatRequest) -> dict:
         async with gmail_mcp_session() as session:
             available_tools = await session.list_tools()
             tools = _email_tools(available_tools.tools)
-            for _ in range(3):
+            tool_call_count = 0
+            executed_calls: dict[str, str] = {}
+            force_final_answer = False
+            for _ in range(GMAIL_CHAT_TOOL_LIMIT + 1):
+                can_call_tools = (
+                    not force_final_answer
+                    and tool_call_count < GMAIL_CHAT_TOOL_LIMIT
+                )
+                completion_args = {
+                    "model": _groq_model(),
+                    "messages": [system_message, *history],
+                    "temperature": 0.3,
+                }
+                if can_call_tools:
+                    completion_args.update(tools=tools, tool_choice="auto")
                 response = await asyncio.to_thread(
                     client.chat.completions.create,
-                    model=_groq_model(),
-                    messages=[system_message, *history],
-                    tools=tools,
-                    tool_choice="auto",
-                    temperature=0.3,
+                    **completion_args,
                 )
                 assistant_message = response.choices[0].message
                 if not assistant_message.tool_calls:
-                    reply = assistant_message.content or ""
+                    reply = assistant_message.content or CHAT_TOOL_LIMIT_REPLY
                     add_message(request.conversation_id, "assistant", reply)
                     return {"reply": reply, "conversation_id": request.conversation_id}
+                if not can_call_tools:
+                    reply = assistant_message.content or CHAT_TOOL_LIMIT_REPLY
+                    add_message(request.conversation_id, "assistant", reply)
+                    return {"reply": reply, "conversation_id": request.conversation_id}
+
                 history.append(
                     {
                         "role": "assistant",
@@ -593,8 +639,36 @@ async def chat(request: ChatRequest) -> dict:
                         raise HTTPException(status_code=502, detail="Unknown Gmail tool.")
                     try:
                         arguments = json.loads(call.function.arguments or "{}")
-                        result = await _call_mcp_tool(session, name, arguments)
-                        content = json.dumps(result, ensure_ascii=False)
+                        if not isinstance(arguments, dict):
+                            content = "The Gmail tool arguments were invalid."
+                            force_final_answer = True
+                        else:
+                            signature = json.dumps(
+                                [name, arguments],
+                                sort_keys=True,
+                                separators=(",", ":"),
+                            )
+                            if signature in executed_calls:
+                                content = executed_calls[signature]
+                                force_final_answer = True
+                            elif tool_call_count >= GMAIL_CHAT_TOOL_LIMIT:
+                                content = (
+                                    "The safe Gmail tool-call limit was reached. "
+                                    "Use the results already available to answer."
+                                )
+                                force_final_answer = True
+                            else:
+                                tool_call_count += 1
+                                try:
+                                    result = await _call_mcp_tool(
+                                        session, name, arguments
+                                    )
+                                    content = json.dumps(
+                                        result, ensure_ascii=False
+                                    )
+                                except HTTPException as error:
+                                    content = error.detail
+                                executed_calls[signature] = content
                     except HTTPException as error:
                         content = error.detail
                     history.append(
@@ -604,7 +678,16 @@ async def chat(request: ChatRequest) -> dict:
                             "content": content,
                         }
                     )
-        raise HTTPException(status_code=502, detail="Assistant reached its tool-call limit.")
+                if tool_call_count >= GMAIL_CHAT_TOOL_LIMIT:
+                    force_final_answer = True
+
+            add_message(
+                request.conversation_id, "assistant", CHAT_TOOL_LIMIT_REPLY
+            )
+            return {
+                "reply": CHAT_TOOL_LIMIT_REPLY,
+                "conversation_id": request.conversation_id,
+            }
     except HTTPException:
         raise
     except Exception as error:
