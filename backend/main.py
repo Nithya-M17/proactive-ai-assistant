@@ -3,6 +3,7 @@ import base64
 import json
 import logging
 import os
+import re
 import secrets
 import sys
 from contextlib import asynccontextmanager
@@ -39,7 +40,24 @@ def _is_local_http(url: str) -> bool:
 
 def _oauth_error_diagnostic(error: Exception, stage: str) -> str:
     error_type = type(error).__name__
+    description = getattr(error, "description", None)
+    if isinstance(description, str):
+        description = re.sub(
+            r"""(?i)(["']?(?:authorization[_\s-]?code|code[_\s-]?verifier|client[_\s-]?secret|access[_\s-]?token|refresh[_\s-]?token|id[_\s-]?token|code)["']?\s*[:=]\s*["']?)[^"'\s&,;}\]]+""",
+            r"\1[REDACTED]",
+            description,
+        )
+        description = re.sub(r"[\r\n\t\x00-\x08\x0b-\x1f\x7f-\x9f]+", " ", description)
+        description = description[:500].strip()
+    else:
+        description = ""
+
     if error_type == "InvalidGrantError":
+        if description:
+            return (
+                f"Google rejected the authorization code: {description}. "
+                "Check redirect URI consistency and code_verifier preservation."
+            )
         return (
             "Google rejected the authorization code; verify redirect URI consistency "
             "and that the code has not expired or already been used."
@@ -48,6 +66,8 @@ def _oauth_error_diagnostic(error: Exception, stage: str) -> str:
         return "OAuth state validation failed; restart Gmail login in the same browser."
     if isinstance(error, OSError) and stage == "token persistence":
         return "The local OAuth token could not be saved; check backend file permissions."
+    if description:
+        return f"Google OAuth error description: {description}"
     return (
         f"OAuth {stage} failed; verify the Google client configuration, redirect URI, "
         "consent, and network connection."
@@ -253,12 +273,26 @@ def gmail_login():
             include_granted_scopes="true",
             prompt="consent",
         )
+        if not flow.code_verifier:
+            raise HTTPException(
+                status_code=503,
+                detail="Unable to initialize secure Gmail OAuth PKCE.",
+            )
         response = RedirectResponse(url=authorization_url, status_code=307)
         response.set_cookie(
             "gmail_oauth_state",
             state,
             httponly=True,
-            secure=REDIRECT_URI.startswith("https://"),
+            secure=urlparse(REDIRECT_URI).scheme.lower() == "https",
+            samesite="lax",
+            max_age=600,
+            path="/auth/gmail/callback",
+        )
+        response.set_cookie(
+            "gmail_oauth_code_verifier",
+            flow.code_verifier or "",
+            httponly=True,
+            secure=urlparse(REDIRECT_URI).scheme.lower() == "https",
             samesite="lax",
             max_age=600,
             path="/auth/gmail/callback",
@@ -285,6 +319,16 @@ def gmail_callback(request: Request):
             "state was missing or did not match the browser cookie."
         )
         raise HTTPException(status_code=400, detail="OAuth state validation failed.")
+    code_verifier = request.cookies.get("gmail_oauth_code_verifier")
+    if not code_verifier:
+        logger.warning(
+            "Gmail OAuth callback rejected (OAuthPKCEVerifierError): "
+            "the browser did not return the short-lived PKCE verifier cookie."
+        )
+        raise HTTPException(
+            status_code=400,
+            detail="OAuth verifier is missing. Restart Gmail login in the same browser.",
+        )
     if not _callback_url_matches(str(request.url)):
         logger.warning(
             "Gmail OAuth callback URL differs from GMAIL_REDIRECT_URI; "
@@ -292,7 +336,7 @@ def gmail_callback(request: Request):
         )
     stage = "flow setup"
     try:
-        flow = create_gmail_flow(state=state)
+        flow = create_gmail_flow(state=state, code_verifier=code_verifier)
         stage = "authorization code exchange"
         flow.fetch_token(
             authorization_response=f"{REDIRECT_URI}?{request.url.query}"
@@ -303,6 +347,7 @@ def gmail_callback(request: Request):
             f"{os.getenv('FRONTEND_URL', 'http://localhost:5173')}?gmail=connected"
         )
         response.delete_cookie("gmail_oauth_state", path="/auth/gmail/callback")
+        response.delete_cookie("gmail_oauth_code_verifier", path="/auth/gmail/callback")
         return response
     except Exception as error:
         logger.error(

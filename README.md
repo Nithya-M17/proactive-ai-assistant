@@ -50,7 +50,7 @@ Copy-Item .env.example .env
 
 Set `GROQ_API_KEY` in `backend/.env`, and place the downloaded OAuth client JSON at `backend/credentials.json` (or set `GOOGLE_CREDENTIALS_FILE`). Do not share or commit either file.
 
-For **local development only**, add `http://localhost:8000/auth/gmail/callback` to the Google OAuth client's authorized redirect URIs, keep `ENVIRONMENT=development`, and use the matching `GMAIL_REDIRECT_URI`. The app enables OAuthlib's HTTP exception only for this local development URL. OAuth state is also bound to a short-lived, HTTP-only browser cookie and checked on callback. Callback failures log the processing stage, exception class, and a safe diagnostic category; authorization codes, state values, tokens, credentials, and raw exception text are not logged. Production must set `ENVIRONMENT=production` and configure HTTPS for both the public callback URL and `GMAIL_REDIRECT_URI`; insecure OAuth transport is explicitly removed.
+For **local development only**, add `http://localhost:8000/auth/gmail/callback` to the Google OAuth client's authorized redirect URIs, keep `ENVIRONMENT=development`, and use the matching `GMAIL_REDIRECT_URI`. The app enables OAuthlib's HTTP exception only for this local development URL. OAuth state and the PKCE verifier are carried in short-lived, HTTP-only browser cookies and restored on callback. Callback failures log the processing stage, exception class, and a safe diagnostic category; authorization codes, state values, tokens, credentials, and raw exception text are not logged. Production must set `ENVIRONMENT=production` and configure HTTPS for both the public callback URL and `GMAIL_REDIRECT_URI`; insecure OAuth transport is explicitly removed.
 
 Start the backend from the repository root:
 

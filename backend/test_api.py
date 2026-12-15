@@ -5,7 +5,7 @@ import unittest
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, Mock, call, patch
 
 from fastapi.testclient import TestClient
 
@@ -150,37 +150,66 @@ class AssistantApiTests(unittest.TestCase):
         gmail_service.assert_not_called()
 
     def test_oauth_callback_uses_configured_redirect_and_matching_state(self):
-        flow = Mock()
-        flow.credentials.to_json.return_value = '{"test_token":"placeholder"}'
+        login_flow = Mock()
+        login_flow.code_verifier = "test-code-verifier"
+        login_flow.authorization_url.return_value = (
+            "https://accounts.google.test/oauth?state=test-state",
+            "test-state",
+        )
+        callback_flow = Mock()
+        callback_flow.credentials.to_json.return_value = '{"test_token":"placeholder"}'
         token_path = Path(self.temp_dir.name) / "token.json"
         with (
             patch("backend.main.REDIRECT_URI", "http://testserver/auth/gmail/callback"),
             patch("backend.main.TOKEN_FILE", token_path),
-            patch("backend.main.create_gmail_flow", return_value=flow) as create_flow,
+            patch(
+                "backend.main.create_gmail_flow",
+                side_effect=[login_flow, callback_flow],
+            ) as create_flow,
         ):
-            self.client.cookies.set("gmail_oauth_state", "test-state")
+            login_response = self.client.get(
+                "/auth/gmail/login", follow_redirects=False
+            )
+            self.assertEqual(login_response.status_code, 307)
+            self.assertEqual(
+                self.client.cookies.get("gmail_oauth_code_verifier"),
+                "test-code-verifier",
+            )
             response = self.client.get(
                 "/auth/gmail/callback?state=test-state&code=test-code",
                 follow_redirects=False,
             )
 
         self.assertEqual(response.status_code, 307)
-        create_flow.assert_called_once_with(state="test-state")
-        flow.fetch_token.assert_called_once_with(
+        login_flow.authorization_url.assert_called_once_with(
+            access_type="offline",
+            include_granted_scopes="true",
+            prompt="consent",
+        )
+        create_flow.assert_has_calls(
+            [call(), call(state="test-state", code_verifier="test-code-verifier")]
+        )
+        callback_flow.fetch_token.assert_called_once_with(
             authorization_response=(
                 "http://testserver/auth/gmail/callback?"
                 "state=test-state&code=test-code"
             )
         )
+        set_cookies = "\n".join(response.headers.get_list("set-cookie"))
+        self.assertIn("gmail_oauth_code_verifier", set_cookies)
         self.assertTrue(token_path.is_file())
 
     def test_oauth_failure_logs_type_without_sensitive_exception_text(self):
         class InvalidGrantError(Exception):
-            pass
+            error = "invalid_grant"
+            description = (
+                "Invalid code_verifier=unit-test-verifier; "
+                "client_secret=unit-test-secret"
+            )
 
         flow = Mock()
         flow.fetch_token.side_effect = InvalidGrantError(
-            "authorization_code=not-for-logs client_secret=not-for-logs"
+            "authorization_code=not-for-logs"
         )
         with (
             patch("backend.main.REDIRECT_URI", "http://testserver/auth/gmail/callback"),
@@ -188,6 +217,9 @@ class AssistantApiTests(unittest.TestCase):
             self.assertLogs("backend.main", level="ERROR") as captured,
         ):
             self.client.cookies.set("gmail_oauth_state", "test-state")
+            self.client.cookies.set(
+                "gmail_oauth_code_verifier", "test-code-verifier"
+            )
             response = self.client.get(
                 "/auth/gmail/callback?state=test-state&code=test-code",
             )
@@ -195,8 +227,12 @@ class AssistantApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 400)
         logs = "\n".join(captured.output)
         self.assertIn("InvalidGrantError", logs)
-        self.assertIn("redirect URI consistency", logs)
+        self.assertIn("Google rejected the authorization code", logs)
+        self.assertIn("code_verifier=[REDACTED]", logs)
+        self.assertIn("client_secret=[REDACTED]", logs)
         self.assertNotIn("not-for-logs", logs)
+        self.assertNotIn("unit-test-verifier", logs)
+        self.assertNotIn("unit-test-secret", logs)
 
 
 if __name__ == "__main__":

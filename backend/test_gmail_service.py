@@ -1,11 +1,42 @@
 import base64
 import unittest
+from pathlib import Path
 from unittest.mock import Mock, patch
 
-from backend.gmail_service import get_recent_emails, read_email
+from backend.gmail_service import (
+    REDIRECT_URI,
+    SCOPES,
+    create_gmail_flow,
+    get_recent_emails,
+    read_email,
+)
 
 
 class GmailServiceTests(unittest.TestCase):
+    def test_oauth_flow_keeps_shared_scopes_state_and_pkce(self):
+        oauth_file = Path(__file__)
+        flow = Mock()
+        with (
+            patch("backend.gmail_service.CREDENTIALS_FILE", oauth_file),
+            patch(
+                "backend.gmail_service.Flow.from_client_secrets_file",
+                return_value=flow,
+            ) as create_flow,
+        ):
+            result = create_gmail_flow(
+                state="state-placeholder",
+                code_verifier="verifier-placeholder",
+            )
+
+        create_flow.assert_called_once_with(
+            str(oauth_file),
+            scopes=SCOPES,
+            state="state-placeholder",
+            code_verifier="verifier-placeholder",
+            autogenerate_code_verifier=True,
+        )
+        self.assertEqual(result.redirect_uri, REDIRECT_URI)
+
     def test_lists_recent_inbox_messages_with_metadata(self):
         service = Mock()
         messages = service.users.return_value.messages.return_value

@@ -27,13 +27,19 @@ REDIRECT_URI = os.getenv(
 )
 
 
-def create_gmail_flow(state: str | None = None) -> Flow:
+def create_gmail_flow(
+    state: str | None = None, code_verifier: str | None = None
+) -> Flow:
     if not CREDENTIALS_FILE.is_file():
         raise FileNotFoundError(
             "Google OAuth credentials are missing. Add backend/credentials.json."
         )
     flow = Flow.from_client_secrets_file(
-        str(CREDENTIALS_FILE), scopes=SCOPES, state=state
+        str(CREDENTIALS_FILE),
+        scopes=SCOPES,
+        state=state,
+        code_verifier=code_verifier,
+        autogenerate_code_verifier=True,
     )
     flow.redirect_uri = REDIRECT_URI
     return flow
