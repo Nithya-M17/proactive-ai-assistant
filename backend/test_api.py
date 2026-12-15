@@ -13,8 +13,28 @@ from backend import main
 
 
 @asynccontextmanager
-async def fake_mcp_session():
-    yield object()
+async def fake_mcp_session(session=None):
+    yield session or object()
+
+
+class FakeMcpSession:
+    def __init__(self, *results):
+        self.results = list(results)
+        self.calls = []
+
+    async def call_tool(self, name, arguments):
+        self.calls.append((name, arguments))
+        return self.results.pop(0)
+
+
+def mcp_text_result(*payloads):
+    return SimpleNamespace(
+        isError=False,
+        content=[
+            SimpleNamespace(text=json.dumps(payload))
+            for payload in payloads
+        ],
+    )
 
 
 def fake_groq_client(content):
@@ -48,11 +68,17 @@ class AssistantApiTests(unittest.TestCase):
         self.temp_dir.cleanup()
 
     def test_analysis_endpoint_persists_summary_and_extracted_tasks(self):
-        email = {
+        first_email = {
             "id": "mail-1",
             "from": "Ada <ada@example.com>",
             "subject": "Proposal",
             "body": "Please review the proposal by 2026-12-20.",
+        }
+        second_email = {
+            "id": "mail-2",
+            "from": "Lee <lee@example.com>",
+            "subject": "Schedule",
+            "body": "The meeting is next Tuesday.",
         }
         analysis = {
             "summary": "Ada needs a proposal review.",
@@ -65,21 +91,25 @@ class AssistantApiTests(unittest.TestCase):
                 }
             ],
         }
+        mcp_session = FakeMcpSession(
+            mcp_text_result({"id": "mail-1"}, {"id": "mail-2"}),
+            mcp_text_result(first_email),
+            mcp_text_result(second_email),
+        )
         with (
             patch("backend.main._require_gmail_connection"),
             patch("backend.main._groq_client", return_value=fake_groq_client(json.dumps(analysis))),
-            patch("backend.main.gmail_mcp_session", return_value=fake_mcp_session()),
             patch(
-                "backend.main._call_mcp_tool",
-                new=AsyncMock(side_effect=[[{"id": "mail-1"}], email]),
+                "backend.main.gmail_mcp_session",
+                return_value=fake_mcp_session(mcp_session),
             ),
         ):
-            response = self.client.post("/gmail/analyze", json={"limit": 1})
+            response = self.client.post("/gmail/analyze", json={"limit": 2})
 
         self.assertEqual(response.status_code, 200, response.text)
         payload = response.json()
         self.assertEqual(payload["summary"], analysis["summary"])
-        self.assertEqual(payload["emails_analyzed"], 1)
+        self.assertEqual(payload["emails_analyzed"], 2)
         self.assertEqual(payload["tasks"][0]["title"], "Review the proposal")
         self.assertEqual(payload["tasks"][0]["due_date"], "2026-12-20")
         self.assertEqual(payload["tasks"][0]["priority"], "high")
@@ -87,6 +117,70 @@ class AssistantApiTests(unittest.TestCase):
         self.assertEqual(
             self.client.get("/gmail/summary").json()["summary"], analysis["summary"]
         )
+
+    def test_email_list_endpoint_decodes_multiple_mcp_content_blocks(self):
+        emails = [
+            {"id": "mail-1", "subject": "First"},
+            {"id": "mail-2", "subject": "Second"},
+            {"id": "mail-3", "subject": "Third"},
+        ]
+        session = FakeMcpSession(mcp_text_result(*emails))
+        with (
+            patch("backend.main._require_gmail_connection"),
+            patch(
+                "backend.main.gmail_mcp_session",
+                return_value=fake_mcp_session(session),
+            ),
+        ):
+            response = self.client.get("/gmail/emails")
+
+        self.assertEqual(response.status_code, 200, response.text)
+        payload = response.json()
+        self.assertEqual(payload["count"], 3)
+        self.assertEqual(payload["emails"], emails)
+        self.assertTrue(all(isinstance(email, dict) for email in payload["emails"]))
+        self.assertEqual(session.calls[0][0], "list_recent_emails")
+
+    def test_email_list_endpoint_handles_single_array_or_empty_mcp_result(self):
+        email = {"id": "mail-1"}
+        test_cases = [
+            (mcp_text_result([email]), [email]),
+            (mcp_text_result([json.dumps(email)]), [email]),
+            (mcp_text_result(email), [email]),
+            (SimpleNamespace(isError=False, content=[]), []),
+        ]
+        for result, expected in test_cases:
+            with self.subTest(expected=expected):
+                with (
+                    patch("backend.main._require_gmail_connection"),
+                    patch(
+                        "backend.main.gmail_mcp_session",
+                        return_value=fake_mcp_session(FakeMcpSession(result)),
+                    ),
+                ):
+                    response = self.client.get("/gmail/emails")
+
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(response.json(), {
+                    "count": len(expected),
+                    "emails": expected,
+                })
+
+    def test_email_detail_endpoint_returns_a_dictionary(self):
+        email = {"id": "mail-1", "subject": "Proposal", "body": "Review by Friday."}
+        session = FakeMcpSession(mcp_text_result(email))
+        with (
+            patch("backend.main._require_gmail_connection"),
+            patch(
+                "backend.main.gmail_mcp_session",
+                return_value=fake_mcp_session(session),
+            ),
+        ):
+            response = self.client.get("/gmail/emails/mail-1")
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json(), email)
+        self.assertIsInstance(response.json(), dict)
 
     def test_chat_route_keeps_user_and_assistant_history(self):
         with (

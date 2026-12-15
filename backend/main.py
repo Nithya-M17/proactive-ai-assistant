@@ -218,15 +218,57 @@ async def _call_mcp_tool(session: ClientSession, name: str, arguments: dict) -> 
             item.text for item in result.content if hasattr(item, "text")
         )
         raise HTTPException(status_code=502, detail=detail or "Gmail MCP tool failed.")
-    values = [item.text for item in result.content if hasattr(item, "text")]
+    values = [
+        _decode_mcp_text(item.text)
+        for item in result.content
+        if hasattr(item, "text")
+    ]
+
+    if name == "list_recent_emails":
+        if not values:
+            return []
+        emails = (
+            values[0]
+            if len(values) == 1 and isinstance(values[0], list)
+            else values
+        )
+        if not all(isinstance(email, dict) for email in emails):
+            raise HTTPException(
+                status_code=502,
+                detail="Gmail MCP returned an unexpected email list format.",
+            )
+        return emails
+
+    if name == "read_email":
+        if len(values) == 1 and isinstance(values[0], dict):
+            return values[0]
+        raise HTTPException(
+            status_code=502,
+            detail="Gmail MCP returned an unexpected email format.",
+        )
+
     if not values:
         return {}
-    if len(values) == 1:
+    return values[0] if len(values) == 1 else values
+
+
+def _decode_mcp_text(text: str) -> Any:
+    try:
+        value = json.loads(text)
+    except json.JSONDecodeError:
+        return text
+
+    if isinstance(value, str):
         try:
-            return json.loads(values[0])
+            return json.loads(value)
         except json.JSONDecodeError:
-            return values[0]
-    return values
+            return value
+    if isinstance(value, list):
+        return [
+            _decode_mcp_text(item) if isinstance(item, str) else item
+            for item in value
+        ]
+    return value
 
 
 def _email_tools(mcp_tools: list) -> list[dict]:
